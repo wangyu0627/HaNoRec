@@ -55,7 +55,7 @@ class NativeIntegrationTest(unittest.TestCase):
 
             image = root / "item.png"
             Image.new("RGB", (56, 56), color="red").save(image)
-            prompts = ["A", "Title 2", "Two titles: 海 and Sky"]
+            prompts = ["A", "Title 2", "Two titles: \N{BLACK SUN WITH RAYS} and Sky"]
             rows = []
             for index, prompt in enumerate(prompts):
                 count = 0 if text_only else (2 if index == 2 else 1)
@@ -63,7 +63,7 @@ class NativeIntegrationTest(unittest.TestCase):
                     "messages": [{"role": "user", "content": "<image>" * count + prompt}],
                     "images": [str(image)] * count,
                 })
-            answers = ["Yes", "短", "A long title", "No", "Book", "X"]
+            answers = ["Yes", "\N{CHECK MARK}", "A long title", "No", "Book", "X"]
             requests = list(zip(rows * 2, answers, strict=True))
             builder = AnswerBatch(processor, text_only, cutoff_len=512)
             batch, labels = builder(requests, device="cpu")

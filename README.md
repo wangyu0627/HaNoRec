@@ -1,10 +1,10 @@
-# HaNoRec · SIGIR 2026
+# HaNoRec | SIGIR 2026
 
-[Multimodal Large Language Models with Adaptive Preference Optimization for Sequential Recommendation](https://arxiv.org/abs/2511.18740) · [DOI](https://doi.org/10.1145/3805712.3809590) · [中文运行说明](QUICKSTART_zh.md)
+[Multimodal Large Language Models with Adaptive Preference Optimization for Sequential Recommendation](https://arxiv.org/abs/2511.18740) | [DOI](https://doi.org/10.1145/3805712.3809590) | [Quick start and troubleshooting](QUICKSTART.md)
 
 This refactor uses PyTorch, Transformers and PEFT directly. It includes the dataset builder, HaRS catalog encoder, NoDO hooks, SFT and DPO training, validation, checkpoint loading and test scoring. No private LLaMA-Factory fork is required.
 
-**先跑通流程**　建议用 Python 3.11。自检在本机临时生成小模型、24 张图片和用户记录，运行一轮 SFT 和一轮 DPO，重新加载两阶段权重并检查预测。自检无需联网、GPU、正式数据或预训练权重。首次安装依赖需要联网。随机小模型的分数只用于检查流程。
+The CPU smoke test creates a tiny model, 24 images and synthetic user histories. It trains for one epoch each of SFT and DPO, reloads both adapters and checks the predictions. Once the dependencies are installed, the test runs offline without a GPU, a dataset download or pretrained weights. Scores from the randomly initialized model only verify that the pipeline runs.
 
 ## Quick start
 
@@ -50,7 +50,7 @@ data/
 
 For a different layout pass `--data-dir /path/to/microlens` for that dataset. The three published splits for Microlens and MovieLens are checked for disjoint user IDs. Their provided order is preserved and marked unverified. To supply raw events for any dataset, add `--interactions events.csv` to every invocation. Use a header of `user,item,timestamp` with IDs matching the local catalog. Numeric timestamps or consistent ISO 8601 times are supported. Duplicate user timestamps require finer time resolution. This route orders each user's events and assigns users to 8:1:1 splits with a fixed seed.
 
-**Netflix**　公开交互表按物品 ID 递增，仓库拒绝用它推断时间先后。正式运行必须传入带真实时间的事件文件。以下命令里的文件名代表你自行保存的原始记录。缺少该文件时仍可运行全部离线自检。
+**Netflix** requires timestamped events. The published sequences are sorted by item ID, so they cannot establish viewing order. Replace `data/netflix/events.csv` below with the path to your original records. Pass the same `--interactions` file during training and prediction. The offline smoke tests work without it.
 
 ```bash
 python scripts/prepare_data.py --dataset netflix --interactions data/netflix/events.csv
