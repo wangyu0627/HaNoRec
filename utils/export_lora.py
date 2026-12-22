@@ -1,34 +1,30 @@
-import os
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from peft import PeftModel
+"""Export merged SFT or SFT+DPO weights without hard-coded dataset paths."""
+import argparse
+from pathlib import Path
 
-def merge_lora(base_model_name, sft_lora_path, save_path):
-    print(f"🔵 Loading base model: {base_model_name}")
-    model = AutoModelForCausalLM.from_pretrained(
-        base_model_name,
-        torch_dtype=torch.bfloat16,
-        trust_remote_code=True
-    )
 
-    print(f"🟢 Loading SFT LoRA from: {sft_lora_path}")
-    model = PeftModel.from_pretrained(model, sft_lora_path, is_trainable=False)
+def main():
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoProcessor, AutoTokenizer, Qwen2_5_VLForConditionalGeneration
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--sft", required=True, help="Selected SFT epoch directory")
+    parser.add_argument("--dpo", help="Selected DPO epoch directory")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--text-only", action="store_true")
+    args = parser.parse_args()
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    cls = AutoModelForCausalLM if args.text_only else Qwen2_5_VLForConditionalGeneration
+    processor = AutoTokenizer if args.text_only else AutoProcessor
+    model = cls.from_pretrained(args.model, torch_dtype="auto")
+    for adapter in (args.sft, args.dpo):
+        if adapter:
+            model = PeftModel.from_pretrained(model, adapter).merge_and_unload()
+    args.output.mkdir(parents=True)
+    model.save_pretrained(args.output, safe_serialization=True)
+    processor.from_pretrained(args.model).save_pretrained(args.output)
 
-    print("🧩 Merging LoRA weights into base model...")
-    model = model.merge_and_unload()
-
-    print(f"💾 Saving merged model to: {save_path}")
-    model.save_pretrained(save_path, safe_serialization=False)
-
-    tokenizer = AutoTokenizer.from_pretrained(base_model_name, trust_remote_code=True)
-    tokenizer.save_pretrained(save_path)
-
-    print("✅ Merge and save completed.")
 
 if __name__ == "__main__":
-    # 👉 
-    base_model_name = "/data/my_name/MLLMRec/Qwen-2.5-3B-Instruct"  # or absolute path to HF model
-    sft_lora_path = "/data/my_name/MLLMRec/checkpoints/netflix/sft_3_lora_qwen"
-    save_path = "/data/my_name/MLLMRec/Qwen-2.5-3B-Instruct-SFT-Netflix_3"
-
-    merge_lora(base_model_name, sft_lora_path, save_path)
+    main()

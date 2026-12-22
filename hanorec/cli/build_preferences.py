@@ -1,4 +1,4 @@
-"""Build preference data from the repository's current SFT files."""
+"""Rebuild SFT and DPO from TSV or real timestamped events, with a shared candidate list."""
 
 from __future__ import annotations
 
@@ -6,53 +6,35 @@ import argparse
 import json
 from pathlib import Path
 
-from hanorec.data.preference import build_preference_file
+from hanorec.data.preference import prepare_data
+from hanorec.data.sequences import DATASETS, SPLITS
 
 
-def parse_args() -> argparse.Namespace:
+def main(*, all_tasks: bool = False) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", required=True, choices=["microlens", "netflix", "movielens"])
-    parser.add_argument("--split", default="train", choices=["train", "val", "test"])
-    parser.add_argument("--hit", type=int, required=True, choices=[1, 3])
+    parser.add_argument("--dataset", required=True, choices=DATASETS)
+    parser.add_argument("--split", choices=SPLITS, default=None if all_tasks else "train")
+    parser.add_argument("--hit", type=int, choices=[1, 3], required=not all_tasks)
     parser.add_argument("--seed", type=int, default=2025)
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
-    parser.add_argument("--source", type=Path)
+    parser.add_argument("--data-dir", type=Path, help="Override data/<dataset>/")
     parser.add_argument("--titles", type=Path)
-    parser.add_argument("--tsv", type=Path)
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--images", type=Path)
+    parser.add_argument("--tsv", type=Path, help="Override --split while checking all three user partitions")
+    parser.add_argument("--interactions", type=Path, help="CSV/TSV with user,item,timestamp. Required for Netflix.")
+    parser.add_argument("--output", type=Path, help="Custom DPO JSON for one split/task")
+    parser.add_argument("--sft-output", type=Path, help="Custom SFT JSON for one split/task")
     parser.add_argument("--force", action="store_true")
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    root = args.repo_root.resolve()
-    data_dir = root / "data" / args.dataset
-    source = args.source or data_dir / f"{args.split}-mllm_sft_{args.hit}.json"
-    title_name = {
-        "microlens": "Microlens_titles.csv",
-        "netflix": "Netflix_titles.csv",
-        "movielens": "Movielens_titles.csv",
-    }[args.dataset]
-    titles = args.titles or data_dir / title_name
-    tsv = args.tsv or data_dir / f"{args.split}.tsv"
-    output = args.output or (
-        root
-        / "artifacts"
-        / "hanorec"
-        / args.dataset
-        / f"{args.split}-mllm_dpo_{args.hit}.json"
-    )
-    report = build_preference_file(
-        source,
-        titles,
-        tsv,
-        output,
-        hit=args.hit,
-        seed=args.seed,
-        force=args.force,
-    )
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    parser.add_argument("--validate-only", action="store_true", help="Check data and manifests without writing")
+    args = vars(parser.parse_args())
+    split, hit = args.pop("split"), args.pop("hit")
+    try:
+        reports = prepare_data(
+            splits=(split,) if split else SPLITS, hits=(hit,) if hit else (1, 3), **args
+        )
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+    print(json.dumps(reports if all_tasks else reports[0], ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

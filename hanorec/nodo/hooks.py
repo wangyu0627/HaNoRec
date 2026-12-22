@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from math import isfinite
 from typing import Any
 
 
@@ -16,6 +17,34 @@ class PerturbationRecord:
     adapter_name: str
     noise_a: Any
     noise_b: Any
+
+
+def _require_no_checkpointing(model: Any) -> None:
+    for name, module in model.named_modules():
+        if (
+            getattr(module, "is_gradient_checkpointing", False) is True
+            or getattr(module, "gradient_checkpointing", False) is True
+            or getattr(module, "_checkpoint_wrapped_module", None) is not None
+        ):
+            raise RuntimeError(
+                f"NoDO requires gradient checkpointing disabled ({name or 'model'}). "
+                "Backward recomputation would run without the forward noise."
+            )
+
+
+def disable_gradient_checkpointing_for_nodo(model: Any) -> None:
+    """Disable Transformers checkpointing on a policy model before training.
+
+    Call after attaching LoRA. A DDP wrapper may expose the method only on
+    the underlying model. Manual calls to torch.utils.checkpoint in a custom
+    forward cannot be detected from model flags and must also be disabled.
+    """
+    for _, module in model.named_modules():
+        disable = getattr(module, "gradient_checkpointing_disable", None)
+        if callable(disable):
+            disable()
+            break
+    _require_no_checkpointing(model)
 
 
 def _active_adapter_names(module: Any) -> list[str]:
@@ -82,8 +111,14 @@ def perturb_lora_weights(
     linear noise terms and are removed even if the model forward raises.
     """
 
-    if sigma < 0:
-        raise ValueError("sigma must be non-negative")
+    if not isfinite(sigma) or sigma < 0:
+        raise ValueError("sigma must be finite and non-negative")
+    if sigma == 0:
+        yield []
+        return
+
+    # Re-check every step in case the trainer enabled checkpointing during setup.
+    _require_no_checkpointing(model)
 
     pairs = list(iter_active_lora_pairs(model))
     if not pairs:

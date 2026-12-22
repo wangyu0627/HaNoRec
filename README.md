@@ -1,319 +1,114 @@
-# [SIGIR 2026] HaNoRec: Multimodal Large Language Models with Adaptive Preference Optimization for Sequential Recommendation
-Yu Wang, Yanghui Yang*, Le Wu, Yi Zhang, Fei Liu and Richang Hong. [[Paper link]](https://dl.acm.org/doi/10.1145/3805712.3809590)
+# HaNoRec · SIGIR 2026
 
-## Model Architecture
-<img src='model.png' />
+[Multimodal Large Language Models with Adaptive Preference Optimization for Sequential Recommendation](https://arxiv.org/abs/2511.18740) · [DOI](https://doi.org/10.1145/3805712.3809590) · [中文运行说明](QUICKSTART_zh.md)
 
-## 🧰 Environment Setup for HaNoRec
+This refactor uses PyTorch, Transformers and PEFT directly. It includes the dataset builder, HaRS catalog encoder, NoDO hooks, SFT and DPO training, validation, checkpoint loading and test scoring. No private LLaMA-Factory fork is required.
 
-You can run the following command to download the codes faster:
+**先跑通流程**　建议用 Python 3.11。自检在本机临时生成小模型、24 张图片和用户记录，运行一轮 SFT 和一轮 DPO，重新加载两阶段权重并检查预测。自检无需联网、GPU、正式数据或预训练权重。首次安装依赖需要联网。随机小模型的分数只用于检查流程。
 
-```bash
-conda create -y -n hanorec python=3.10
-conda activate hanorec
-pip install -r requirement.txt
-```
+## Quick start
 
-## 💡 Dataset Structure and Download
-
-You can download multimodal recommendation files in the following datasets:
-
-**Microlens**/ **Netflix**/ **Movielens** [[Google Drive]](https://drive.google.com/file/d/1hYlIN6qt7vnzCd4ZwBSFkvMBeqo63d4b/view)
-
-Each dataset consists of a training set, a validation set, and a test set. During the training process, we utilize the validation set to determine when to stop the training in order to prevent overfitting.
-
-```plaintext
-- microlens (netflix/movielens)
-|--- dataset_pairs #  user-item pairs
-|--- dataset_titles #  item titles
-|--- train/val/test.tsv # training/validation/test set
-|--- train/val/test_sft_1 # training/validation/test for MLLM SFT (HR@1)
-|--- train/val/test_sft_3 # training/validation/test for MLLM SFT (HR@3 && NDCG@3)
-```
-
-> [!NOTE]
-> The architecture tag above expects `model.png` at the repository root. Add the paper architecture figure with that filename when preparing a release; it is not included in the current working tree.
-
-## Overview
-
-HaNoRec improves multimodal sequential recommendation in two stages. First, Qwen2.5-VL is supervised on the current recommendation data to obtain a task-specific LoRA adapter. Second, the SFT samples are converted into deterministic preference pairs and optimized with HaNoRec, which combines Hardness-aware Reward Scaling (HaRS) and Noise-Driven Optimization (NoDO).
-
-```text
-Current TSV, titles, images, and SFT JSON
-    -> Qwen2.5-VL supervised fine-tuning
-    -> chosen/rejected preference construction
-    -> multimodal catalog encoding and Top-K retrieval
-    -> offline HaRS sample hardness
-    -> HaNoRec DPO with dynamic per-sample beta and NoDO
-```
-
-The implementation supports two tasks:
-
-| Argument | Task | Evaluation |
-|---|---|---|
-| `--hit 1` | Binary Yes/No next-item preference | AUC |
-| `--hit 3` | Top-3 next-item ranking | HR@3 and NDCG@3 |
-
-Run all commands from the repository root.
-
-## Repository Layout
-
-The relevant files are organized as follows:
-
-```text
-.
-|--- Qwen-2.5-VL-3B-Instruct/        # local multimodal base model
-|--- data/<dataset>/                 # current source data; treated as read-only
-|--- checkpoints/<dataset>/
-|    |--- sft_1_lora_qwenvl/         # SFT adapter for the binary task
-|    `--- sft_3_lora_qwenvl/         # SFT adapter for the ranking task
-|--- artifacts/hanorec/<dataset>/    # generated preferences, embeddings, and hardness
-|--- configs/hanorec/                # six HaNoRec training configurations
-|--- hanorec/                        # HaRS, NoDO, data, and trainer implementation
-|--- scripts/prepare_hanorec.py      # offline preference and hardness preparation
-`--- scripts/train_hanorec.py        # end-to-end HaNoRec entry point
-```
-
-The current repository already contains the six SFT adapter directories expected by the HaNoRec configurations. If you use these adapters, you may go directly to [HaNoRec data preparation](#stage-2-prepare-hanorec-preference-data-and-hars-hardness).
-
-## Stage 1: Supervised Fine-Tuning
-
-### 1.1 Prepare SFT data
-
-For each dataset and task, the multimodal SFT files used by this repository follow these names:
-
-```text
-data/<dataset>/train-mllm_sft_<hit>.json
-data/<dataset>/val-mllm_sft_<hit>.json
-data/<dataset>/test-mllm_sft_<hit>.json
-```
-
-Each JSON sample contains a user/assistant conversation and the associated item image paths. Keep the TSV files, title CSV files, image directories, and SFT JSON files together under `data/<dataset>/`.
-
-### 1.2 Train an SFT adapter
-
-HaNoRec expects the SFT adapter at:
-
-```text
-checkpoints/<dataset>/sft_<hit>_lora_qwenvl
-```
-
-The repository includes `train/mllm_sft.sh` as the original SFT recipe. Before using it on another machine, update its Conda activation path, `PYTHONPATH`, model path, dataset name, dataset directory, and output directory. The legacy SFT entries at `LLaMA-Factory/data/dataset_info.json` also contain the original `/data/wy/MLLMRec/...` paths; change their `file_name` values to your current absolute paths or repository-relative paths, for example:
-
-```json
-"file_name": "../../data/microlens/train-mllm_sft_1.json"
-```
-
-After selecting the dataset and task in the script, run:
+Run these commands in the repository root inside an activated Python 3.11 environment.
 
 ```bash
-bash train/mllm_sft.sh
+python -m pip install -r requirements.txt
+python scripts/smoke_test.py
 ```
 
-A portable equivalent can be launched directly through the bundled LLaMA-Factory after fixing the corresponding dataset registration:
+The last line should start with `Smoke test passed`. The default test uses a tiny Qwen2.5-VL with real image inputs. Additional checks are available.
 
 ```bash
-REPO_ROOT="$(pwd)"
-DATASET="microlens"
-HIT="1"
-
-export PYTHONPATH="${REPO_ROOT}/LLaMA-Factory/src:${PYTHONPATH}"
-
-python -m llamafactory.cli train \
-  --stage sft \
-  --do_train true \
-  --model_name_or_path "${REPO_ROOT}/Qwen-2.5-VL-3B-Instruct" \
-  --dataset_dir "${REPO_ROOT}/LLaMA-Factory/data" \
-  --dataset "${DATASET}_vl_train_sft_${HIT}" \
-  --template qwen2_vl \
-  --finetuning_type lora \
-  --lora_target all \
-  --lora_rank 8 \
-  --lora_alpha 32 \
-  --lora_dropout 0.05 \
-  --cutoff_len 4096 \
-  --per_device_train_batch_size 2 \
-  --gradient_accumulation_steps 8 \
-  --learning_rate 1e-4 \
-  --num_train_epochs 5 \
-  --lr_scheduler_type cosine \
-  --bf16 true \
-  --report_to none \
-  --output_dir "${REPO_ROOT}/checkpoints/${DATASET}/sft_${HIT}_lora_qwenvl" \
-  --trust_remote_code true
-```
-
-To use validation-based stopping when reproducing SFT, register the corresponding `val-mllm_sft_<hit>.json` file in `dataset_info.json`, pass it as the evaluation dataset, and configure the desired evaluation and checkpoint-selection strategy.
-
-## Stage 2: Prepare HaNoRec Preference Data and HaRS Hardness
-
-Preparation is offline and does not modify the current source data. For example:
-
-```bash
-python scripts/train_hanorec.py --dataset microlens --hit 1 --prepare-only
-```
-
-This command performs the following operations:
-
-1. Aligns each current SFT sample with its TSV target item IDs.
-2. Builds deterministic `chosen` and `rejected` responses.
-3. Rewrites legacy image paths only inside the derived samples so they point to the current repository images.
-4. Encodes item titles and images with the local Qwen2.5-VL model.
-5. Fuses normalized text and visual embeddings and retrieves Top-K neighbors.
-6. Computes and attaches the offline HaRS hardness value for every preference pair.
-
-To inspect the commands without loading the model, use:
-
-```bash
-python scripts/train_hanorec.py --dataset microlens --hit 1 --dry-run
-```
-
-You may also invoke the preparation wrapper directly:
-
-```bash
-python scripts/prepare_hanorec.py \
-  --dataset microlens \
-  --hit 1 \
-  --top-k 10 \
-  --model Qwen-2.5-VL-3B-Instruct
-```
-
-Prepared files are stored under `artifacts/hanorec/<dataset>/`. A typical output set is:
-
-```text
-artifacts/hanorec/microlens/
-|--- train-mllm_dpo_1.json
-|--- catalog_embeddings.npz
-|--- catalog_embeddings.manifest.json
-|--- neighbors-k10.json
-|--- train-mllm_hanorec_1.json
-`--- train-mllm_hanorec_1.manifest.json
-```
-
-Existing derived files are not overwritten by default. Use `--force-prepare` when the source files, encoder model, Top-K value, or task has changed:
-
-```bash
-python scripts/train_hanorec.py \
-  --dataset microlens \
-  --hit 3 \
-  --force-prepare
-```
-
-Because catalog embeddings are shared by both tasks of the same dataset and their manifests validate all referenced item IDs, switching between `--hit 1` and `--hit 3` may require `--force-prepare` the first time.
-
-## Stage 3: Train HaNoRec
-
-The main entry point prepares missing artifacts and then launches HaNoRec DPO through the bundled LLaMA-Factory:
-
-```bash
-python scripts/train_hanorec.py --dataset microlens --hit 1
-```
-
-All supported configurations can be launched with:
-
-```bash
-# Microlens
-python scripts/train_hanorec.py --dataset microlens --hit 1
-python scripts/train_hanorec.py --dataset microlens --hit 3
-
-# Netflix
-python scripts/train_hanorec.py --dataset netflix --hit 1
-python scripts/train_hanorec.py --dataset netflix --hit 3
-
-# Movielens
-python scripts/train_hanorec.py --dataset movielens --hit 1
-python scripts/train_hanorec.py --dataset movielens --hit 3
-```
-
-If the HaRS artifacts already exist and their manifests are current, skip offline preparation:
-
-```bash
-python scripts/train_hanorec.py \
-  --dataset microlens \
-  --hit 1 \
-  --skip-prepare
-```
-
-The original multimodal entry point dispatches to the same pipeline:
-
-```bash
-python main_mllm.py \
-  --do_train \
-  --training_mode dpo \
-  --dataset microlens \
-  --hit 1
-```
-
-## HaNoRec Components
-
-### HaRS: Hardness-aware Reward Scaling
-
-HaRS estimates preference difficulty from the difference between the positive and negative items' multimodal Top-K neighborhood distributions. The offline hardness is combined with the model responsiveness of the current global mini-batch to produce a per-example DPO coefficient:
-
-```text
-beta_i = beta_0 * responsiveness * hardness_i
-```
-
-The responsiveness calculation gathers reward gaps across distributed workers and removes the largest and smallest normalized gaps, so the effective global mini-batch must contain at least three examples.
-
-### NoDO: Noise-Driven Optimization
-
-NoDO samples Gaussian perturbations for the active LoRA A/B modules during each policy training forward pass. Forward hooks implement the perturbed matrix products without modifying the stored LoRA parameters. Hooks are always removed after the forward pass, and reference-model and evaluation forwards remain unperturbed.
-
-## Paper-Aligned Training Defaults
-
-The six files under `configs/hanorec/` define the current training recipes:
-
-| Parameter | Value |
-|---|---|
-| Base model | `Qwen-2.5-VL-3B-Instruct` |
-| SFT adapter | `checkpoints/<dataset>/sft_<hit>_lora_qwenvl` |
-| Preference loss | Sigmoid DPO |
-| Base beta | `0.1` |
-| LoRA rank / alpha / dropout | `8 / 32 / 0.05` |
-| Learning rate | `1e-4` |
-| Epochs | `5` |
-| Per-device mini-batch | `4` with `dataloader_drop_last: true` |
-| Gradient accumulation | `8` |
-| Default Top-K | `10` |
-| Microlens NoDO sigma | `0.05` |
-| Netflix/Movielens NoDO sigma | `0.1` |
-
-The SFT adapter is loaded as the task-specific starting point and a fresh rank-8 DPO LoRA adapter is trained. Output adapters are written to:
-
-```text
-checkpoints/<dataset>/hanorec_<hit>_lora_qwenvl
-```
-
-## Useful Options
-
-| Option | Purpose |
-|---|---|
-| `--dry-run` | Print preparation and training commands without executing them. |
-| `--prepare-only` | Build preferences and HaRS artifacts without starting DPO. |
-| `--skip-prepare` | Reuse existing derived artifacts and start training directly. |
-| `--force-prepare` | Rebuild existing preferences, embeddings, neighbors, and hardness. |
-| `--top-k K` | Change the offline retrieval neighborhood size. |
-| `--config PATH` | Train with a custom HaNoRec YAML configuration. |
-| `--device-map VALUE` | Select the encoder model device mapping used during preparation. |
-
-## Data Safety and Reproducibility
-
-- Files under `data/<dataset>/` are read-only inputs to the HaNoRec preparation pipeline.
-- All generated preferences, embeddings, neighbors, hardness values, and manifests are written under `artifacts/hanorec/<dataset>/`.
-- Derived JSON and NumPy artifacts use temporary files followed by atomic replacement.
-- Existing artifacts are protected from accidental overwrite unless a force option is supplied.
-- Embedding manifests fingerprint the encoder model, title file, image-directory metadata, and referenced item IDs to reject stale caches.
-- Preference construction is deterministic for a fixed seed. The default seed is `2025`.
-
-## Validation
-
-Run the dependency-light test suite from the repository root:
-
-```bash
+python scripts/smoke_test.py --hit 1
+python scripts/smoke_test.py --text-only --hit 3
+python scripts/smoke_test.py --text-only --hit 1
 python -m unittest discover -s tests -t . -p "test_*.py" -v
 ```
 
-The PyTorch/PEFT hook integration tests run automatically when PyTorch is installed. They are reported as skipped in lightweight environments without PyTorch. Full Qwen2.5-VL encoding and 3B-model training require a CUDA-capable environment with the dependencies from `requirement.txt`.
+Add `--work-dir smoke-demo` to keep a smoke test's input files, adapters and results. Use a new directory for each run. Without the flag the temporary workspace is removed on success or failure. For example, after `python scripts/smoke_test.py --work-dir smoke-demo` the following reruns just the evaluation.
 
-For additional implementation details, artifact descriptions, and troubleshooting commands, see [`HANOREC.md`](HANOREC.md).
+```bash
+python main_mllm.py --repo-root smoke-demo --model smoke-demo/tiny-model --dataset microlens --hit 3 --training-mode dpo --do-predict
+```
+
+## Formal inputs
+
+1. Install a matching PyTorch 2.7.1 and torchvision 0.22.1 build for the host GPU, then install the remaining pinned requirements.
+2. Extract the [dataset archive](https://drive.google.com/file/d/1hYlIN6qt7vnzCd4ZwBSFkvMBeqo63d4b/view) under the project root. The loader regenerates all tasks from IDs. It ignores historical SFT JSON, absolute server paths and old predictions.
+3. Set `--model` to a **local** checkpoint for [Qwen2.5-VL-3B-Instruct](https://huggingface.co/Qwen/Qwen2.5-VL-3B-Instruct) or [Qwen2.5-3B-Instruct](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct). The model, dataset, adapters and predictions are external to the source ZIP.
+
+```text
+data/
+  microlens/
+    Microlens_titles.csv        # columns item,title
+    images/                     # <item ID>.jpg
+    train.tsv                   # user ID, TAB, ordered space-separated IDs
+    val.tsv
+    test.tsv
+  movielens/                    # Movielens_titles.csv
+  netflix/                      # Netflix_titles.csv and original timestamped events
+```
+
+For a different layout pass `--data-dir /path/to/microlens` for that dataset. The three published splits for Microlens and MovieLens are checked for disjoint user IDs. Their provided order is preserved and marked unverified. To supply raw events for any dataset, add `--interactions events.csv` to every invocation. Use a header of `user,item,timestamp` with IDs matching the local catalog. Numeric timestamps or consistent ISO 8601 times are supported. Duplicate user timestamps require finer time resolution. This route orders each user's events and assigns users to 8:1:1 splits with a fixed seed.
+
+**Netflix**　公开交互表按物品 ID 递增，仓库拒绝用它推断时间先后。正式运行必须传入带真实时间的事件文件。以下命令里的文件名代表你自行保存的原始记录。缺少该文件时仍可运行全部离线自检。
+
+```bash
+python scripts/prepare_data.py --dataset netflix --interactions data/netflix/events.csv
+```
+
+## Run a complete experiment
+
+Inspect a plan or rebuild only the task data without loading a backbone.
+
+```bash
+python main_mllm.py --dataset microlens --hit 3 --dry-run
+python scripts/prepare_data.py --dataset microlens
+python scripts/prepare_data.py --dataset microlens --validate-only
+```
+
+The last command verifies the Microlens cache prepared by the preceding command.
+
+The default training mode is `both`. It trains SFT, loads the best SFT adapter, merges it into the frozen backbone, trains a new DPO LoRA, then evaluates the best DPO adapter when requested.
+
+```bash
+python main_mllm.py --dataset microlens --hit 3 --model /models/Qwen2.5-VL-3B-Instruct --do-train --do-predict
+python main_llm.py --dataset movielens --hit 1 --model /models/Qwen2.5-3B-Instruct --do-train --do-predict
+```
+
+To train in separate jobs or to evaluate a completed run, use the same data, seed, model directory and run directory in every step.
+
+```bash
+python main_mllm.py --dataset microlens --hit 1 --model /models/Qwen2.5-VL-3B-Instruct --training-mode sft --do-train
+python main_mllm.py --dataset microlens --hit 1 --model /models/Qwen2.5-VL-3B-Instruct --training-mode dpo --do-train
+python main_mllm.py --dataset microlens --hit 1 --model /models/Qwen2.5-VL-3B-Instruct --training-mode dpo --do-predict
+```
+
+A completed stage directory is protected. Use a new `--run-dir` for a repeat experiment. For a new DPO run using an existing SFT, add `--sft-dir /path/to/previous/run/sft` pointing to the directory containing `best.json`. Adapters from the old implementation lack this metadata.
+
+For multi-GPU training, prepare once on a single process and then run with torchrun. Rank 0 performs validation and prediction. HaRS collects reward gaps across ranks. DPO consumes full microbatches only and needs at least three pairs globally before gradient accumulation. Without gradient checkpointing the largest sequences can require considerable GPU memory. Lower `--per-device-train-batch-size` when using multiple workers or adjust `--image-max-pixels` with the same setting in both stages.
+
+```bash
+python scripts/prepare_hanorec.py --dataset microlens --hit 3 --model /models/Qwen2.5-VL-3B-Instruct
+torchrun --standalone --nproc-per-node=8 scripts/train_hanorec.py --dataset microlens --hit 3 --model /models/Qwen2.5-VL-3B-Instruct --skip-prepare --do-train --do-predict
+```
+
+## Data and objective
+
+- The last six interactions supply five chronological history items and one target. Ranking uses that target and nine distinct unseen negatives. The data builder rejects duplicate negative titles and keeps item IDs throughout. History images are included when available. Missing images are marked explicitly. Samples with unresolvable history or target titles are counted and skipped.
+- Binary examples present one target query and no candidate list. AUC uses the log-likelihood difference between Yes and No. Ranking scores all ten answer titles by their mean token log probability including the end-of-turn token. Ties follow the shuffled candidate order. HR@3 and NDCG@3 use one ground-truth ID. The same scoring function runs on validation and test.
+- SFT computes loss only over answer tokens. DPO uses summed answer log probabilities, offline HaRS weights and a global batch responsiveness factor. NoDO perturbs the active policy LoRA only. The reference is the merged SFT with the new adapter disabled. Gradient checkpointing is explicitly disabled so backward recomputation cannot lose the noise.
+- The six YAML recipes in `configs/hanorec` select defaults. MLLM runs up to 5 epochs per stage, text-only runs up to 10. LoRA rank is 8, learning rate is 0.0001 and accumulation is 8. The best checkpoint is selected by validation AUC or NDCG@3. `--patience N` enables early stopping after N consecutive non-improving epochs. Zero disables early stopping. `--epochs` overrides the per-stage limit.
+- `--top-k` controls HaRS neighbors and is independent of ranking candidate count. `--seed` controls sampling, shuffling and initialization. `--train-sample-size` is an optional training-only subset. `--skip-prepare` validates cached files. `--force-prepare` rebuilds derived data, never the source files. Changing sample content, model or task requires matching checkpoints. The prediction command uses the stored training recipe in its output metadata.
+
+## Outputs
+
+| Path under the run root | Purpose |
+|---|---|
+| `artifacts/hanorec/<dataset>/` | Shared SFT and DPO JSON, catalog vectors, neighbors, hardness and manifests |
+| `checkpoints/<dataset>/<mllm or llm>_hit<1 or 3>/sft/` | SFT validation history and selected epoch |
+| `checkpoints/<dataset>/<mllm or llm>_hit<1 or 3>/dpo/` | DPO validation history and selected epoch paired with its SFT |
+| `.../results/<stage>-<run ID>/` | Fresh predictions.jsonl and metrics.json with adapter hashes |
+
+The test command scores the full split and fails on an invalid or single-class AUC split. It never reads an earlier prediction file. The refactor verifies execution on small offline models. It does not establish equivalence to historical paper results.
+
+![HaNoRec architecture](model.png)

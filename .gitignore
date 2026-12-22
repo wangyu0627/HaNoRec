@@ -1,0 +1,16 @@
+.venv/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/
+!hanorec/data/
+!hanorec/data/*.py
+/checkpoints/
+/artifacts/
+/results/
+/Qwen*/
+/smoke-*/
+*.log

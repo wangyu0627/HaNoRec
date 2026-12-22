@@ -1,15 +1,5 @@
-"""Preference-data derivation from the repository's current datasets."""
+"""Prepare task data from catalog IDs and user sequences."""
 
-from .preference import (
-    TitleIndex,
-    build_preference_file,
-    derive_auc_example,
-    derive_ranking_example,
-)
+from .preference import TitleIndex, build_example, prepare_data
 
-__all__ = [
-    "TitleIndex",
-    "build_preference_file",
-    "derive_auc_example",
-    "derive_ranking_example",
-]
+__all__ = ["TitleIndex", "build_example", "prepare_data"]
