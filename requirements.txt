@@ -1,0 +1,13 @@
+# Tested on Python 3.11. Install a matching CUDA build of torch/torchvision first for GPU training.
+torch==2.7.1
+torchvision==0.22.1
+transformers==4.49.0
+peft==0.15.1
+accelerate==1.2.1
+huggingface-hub==0.29.3
+tokenizers==0.21.1
+safetensors==0.5.3
+numpy==2.3.1
+scikit-learn==1.7.2
+Pillow==11.2.1
+PyYAML==6.0.3

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import unittest
 
-from hanorec.nodo.hooks import iter_active_lora_pairs, perturb_lora_weights
+from hanorec.nodo.hooks import (
+    disable_gradient_checkpointing_for_nodo,
+    iter_active_lora_pairs,
+    perturb_lora_weights,
+)
 
 
 class _FakeLoraLayer:
@@ -101,13 +105,54 @@ class LoraPerturbationTest(unittest.TestCase):
         before_b = len(model.lora_B["default"]._forward_hooks)
 
         with perturb_lora_weights(model, sigma=0.1):
-            model(values).sum().backward()
+            loss = model(values).sum()
+        loss.backward()
 
         self.assertIsNotNone(values.grad)
         self.assertIsNotNone(model.lora_A["default"].weight.grad)
         self.assertIsNotNone(model.lora_B["default"].weight.grad)
         self.assertEqual(len(model.lora_A["default"]._forward_hooks), before_a)
         self.assertEqual(len(model.lora_B["default"]._forward_hooks), before_b)
+
+    def test_checkpoint_guard_and_gradients_after_context_exit(self) -> None:
+        class Checkpointed(self.FakePeftLayer):
+            gradient_checkpointing = True
+
+            def gradient_checkpointing_disable(self):
+                self.gradient_checkpointing = False
+
+            def forward(self, x):
+                if self.gradient_checkpointing:
+                    from torch.utils.checkpoint import checkpoint
+                    return checkpoint(super().forward, x, use_reentrant=True)
+                return super().forward(x)
+
+        model = torch.nn.Sequential(Checkpointed())
+        x = torch.tensor([[0.2, 0.7]], requires_grad=True)
+        with self.assertRaisesRegex(RuntimeError, "gradient checkpointing"):
+            with perturb_lora_weights(model, sigma=0.1):
+                model(x)
+        disable_gradient_checkpointing_for_nodo(model)
+        self.assertFalse(model[0].gradient_checkpointing)
+        with perturb_lora_weights(model, sigma=0.1, generator=torch.Generator().manual_seed(13)) as records:
+            actual = model(x)
+        a, b = model.parameters()
+        record = records[0]
+        expected = x + F.linear(F.linear(x, a + record.noise_a), b + record.noise_b)
+        grads = torch.autograd.grad(actual.square().mean(), (a, b, x))
+        target = torch.autograd.grad(expected.square().mean(), (a, b, x))
+        for observed, exact in zip(grads, target, strict=True):
+            torch.testing.assert_close(observed, exact)
+
+    def test_zero_noise_is_a_noop_and_invalid_noise_fails(self) -> None:
+        model = self.FakePeftLayer()
+        with perturb_lora_weights(model, sigma=0) as records:
+            self.assertEqual(records, [])
+            self.assertFalse(model.lora_A["default"]._forward_hooks)
+        for sigma in (-1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                with perturb_lora_weights(model, sigma=sigma):
+                    self.fail("Invalid noise reached the forward pass")
 
 
 if __name__ == "__main__":

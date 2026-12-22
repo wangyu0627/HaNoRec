@@ -1,363 +1,294 @@
-"""Derive HaNoRec pairwise data without rewriting current SFT files."""
+"""Build SFT and DPO records from item IDs. Never recover IDs from generated text."""
 
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import random
 import re
 import tempfile
-from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Sequence
 
+from .sequences import DATASETS, SPLITS, Rows, chronological_splits, read_splits
 
-_UNKNOWN_TITLE = re.compile(r"^\[unknown\s+(\d+)\]$", re.IGNORECASE)
+VERSION = "hanorec-next-item-2"
+_INVALID = re.compile(r"(?:none|null|nan|\[unknown(?:\s+\d+)?\])", re.I)
 
 
 class TitleIndex:
-    """Resolve titles deterministically while retaining duplicate information."""
+    """Keep valid catalog IDs, including different items that share a title."""
 
     def __init__(self, items: Iterable[tuple[int, str]]):
-        self._item_to_title: dict[int, str] = {}
-        title_to_items: dict[str, list[int]] = defaultdict(list)
-        for raw_item_id, raw_title in items:
-            item_id = int(raw_item_id)
-            title = str(raw_title).strip()
-            if title == "None":
-                title = "nan"
-            if not title:
-                raise ValueError(f"Item {item_id} has an empty title")
-            self._item_to_title[item_id] = title
-            title_to_items[title].append(item_id)
-
-        if not self._item_to_title:
-            raise ValueError("Title index must be non-empty")
-        self._title_to_items = {
-            title: sorted(set(item_ids)) for title, item_ids in title_to_items.items()
-        }
-        self.duplicates = {
-            title: item_ids for title, item_ids in self._title_to_items.items() if len(item_ids) > 1
-        }
+        self.titles: dict[int, str] = {}
+        self.invalid = 0
+        seen_ids = set()
+        for item, raw in items:
+            item = int(item)
+            if item in seen_ids:
+                raise ValueError(f"Duplicate item ID {item} in title catalog")
+            seen_ids.add(item)
+            title = " ".join((raw or "").split())
+            if (not title or _INVALID.fullmatch(title)
+                    or any(marker in title for marker in ("<|", "<image>", "<video>", "<audio>"))):
+                self.invalid += 1
+                continue
+            self.titles[item] = title
+        if not self.titles:
+            raise ValueError("No usable titles in catalog")
+        self.ids = sorted(self.titles)
+        self.keys = {item: title.casefold() for item, title in self.titles.items()}
 
     @classmethod
     def from_csv(cls, path: str | Path) -> "TitleIndex":
-        source = Path(path)
-        with source.open("r", encoding="utf-8-sig", newline="") as handle:
+        with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
-            if reader.fieldnames is None or not {"item", "title"}.issubset(reader.fieldnames):
-                raise ValueError(f"{source} must contain item and title columns")
+            if not {"item", "title"} <= set(reader.fieldnames or []):
+                raise ValueError(f"{path} must contain item and title columns")
             return cls((int(row["item"]), row["title"]) for row in reader)
 
-    def _candidates(self, raw_title: str) -> tuple[str, list[int]]:
-        title = str(raw_title).strip()
-        item_ids = self._title_to_items.get(title)
-        if item_ids:
-            return title, item_ids
-
-        title = _clean_title(title)
-        unknown = _UNKNOWN_TITLE.match(title)
-        if unknown:
-            return title, [int(unknown.group(1))]
-        return title, self._title_to_items.get(title, [])
-
-    def resolve(self, raw_title: str, exclude: Iterable[int] = ()) -> int:
-        title, item_ids = self._candidates(raw_title)
-        excluded = {int(item_id) for item_id in exclude}
-        eligible = [item_id for item_id in item_ids if item_id not in excluded]
-        if not item_ids:
-            raise ValueError(f"Unknown title: {title!r}")
-        if not eligible:
-            raise ValueError(
-                f"Title {title!r} is unavailable after excluding {sorted(excluded)}"
-            )
-        return eligible[0]
-
-    def matches(self, raw_title: str, item_id: int) -> bool:
-        _, item_ids = self._candidates(raw_title)
-        return int(item_id) in item_ids
-    def title(self, item_id: int) -> str:
-        return self._item_to_title.get(int(item_id), f"[unknown {int(item_id)}]")
-
     def items(self) -> list[tuple[int, str]]:
-        return sorted(self._item_to_title.items())
+        return [(i, self.titles[i]) for i in self.ids]
+
+    def title(self, item_id: int) -> str:
+        return self.titles[item_id]
+
+    def negatives(self, sequence: list[int], count: int, rng: random.Random) -> list[int]:
+        # Exclude all interactions, including older items outside the displayed history.
+        blocked = {self.keys[i] for i in sequence if i in self.keys}
+        result = []
+        for _ in range(32 * count):
+            item = rng.choice(self.ids)
+            if self.keys[item] not in blocked:
+                blocked.add(self.keys[item])
+                result.append(item)
+                if len(result) == count:
+                    return result
+        # Dense histories and small synthetic catalogs must terminate too.
+        remaining = [i for i in self.ids if self.keys[i] not in blocked]
+        rng.shuffle(remaining)
+        for item in remaining:
+            if self.keys[item] not in blocked:
+                blocked.add(self.keys[item])
+                result.append(item)
+                if len(result) == count:
+                    return result
+        raise ValueError(f"Insufficient distinct unseen titles for {count} negative items")
 
 
-def _clean_title(raw_line: str) -> str:
-    value = raw_line.strip()
-    if value.startswith("<image>"):
-        value = value[len("<image>") :].strip()
-    value = value.rstrip().rstrip(".").rstrip()
-    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
-        value = value[1:-1].strip()
-    if not value:
-        raise ValueError(f"Cannot parse title from line: {raw_line!r}")
-    return value
+def _fingerprint(data: Any) -> str:
+    payload = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _message_pair(sample: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    messages = sample.get("messages")
-    if not isinstance(messages, list) or len(messages) != 2:
-        raise ValueError("SFT sample must contain exactly one user and one assistant message")
-    user, assistant = messages
-    if user.get("role") != "user" or assistant.get("role") != "assistant":
-        raise ValueError("SFT sample roles must be user then assistant")
-    if not isinstance(user.get("content"), str) or not isinstance(assistant.get("content"), str):
-        raise ValueError("Message content must be text")
-    return user, assistant
+def _file_info(path: Path) -> dict[str, str]:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return {"path": str(path.resolve()), "sha256": digest.hexdigest()}
 
 
-def _section_titles(content: str, start_text: str, end_text: str | None = None) -> list[str]:
-    lines = content.splitlines()
-    start = next(
-        (index + 1 for index, line in enumerate(lines) if start_text.casefold() in line.casefold()),
-        None,
-    )
-    if start is None:
-        raise ValueError(f"Prompt section not found: {start_text!r}")
-
-    result: list[str] = []
-    for line in lines[start:]:
-        if end_text and end_text.casefold() in line.casefold():
-            break
-        if not line.strip():
-            continue
-        result.append(_clean_title(line))
-    if not result:
-        raise ValueError(f"Prompt section {start_text!r} contains no titles")
-    return result
-
-
-def _target_title(content: str) -> str:
-    return _section_titles(content, "Whether the user will like the target", None)[0]
-
-
-def _candidate_titles(content: str) -> list[str]:
-    return _section_titles(content, "Below are the candidate", None)
-
-
-def _negative_context_titles(content: str) -> list[str]:
-    return _section_titles(content, "not watched", "Whether the user will like the target")
-
-
-def _base_pairwise_sample(
-    sample: dict[str, Any],
-    user: dict[str, Any],
-    chosen: dict[str, Any],
-    rejected_content: str,
-    positive_item_ids: Sequence[int],
-    negative_item_ids: Sequence[int],
-) -> dict[str, Any]:
-    images = sample.get("images") or []
-    if not isinstance(images, list):
-        raise ValueError("images must be a list")
-    return {
-        "messages": [dict(user)],
-        "chosen": dict(chosen),
-        "rejected": {"role": "assistant", "content": rejected_content},
-        "images": list(images),
-        "positive_item_ids": [int(item_id) for item_id in positive_item_ids],
-        "negative_item_ids": [int(item_id) for item_id in negative_item_ids],
-    }
-
-
-def derive_ranking_example(
-    sample: dict[str, Any],
-    title_index: TitleIndex,
-    positive_item_ids: Sequence[int],
-    rng: random.Random,
-) -> dict[str, Any]:
-    """Convert one current HR@3 SFT sample into a same-length preference pair."""
-
-    user, chosen = _message_pair(sample)
-    chosen_content = chosen["content"].strip()
-    if chosen_content.startswith('""') and chosen_content.endswith('""'):
-        chosen_content = chosen_content[1:-1]
-    chosen_titles = [_clean_title(line) for line in chosen_content.splitlines() if line.strip()]
-    positive_ids = [int(item_id) for item_id in positive_item_ids]
-    if not chosen_titles or len(chosen_titles) != len(positive_ids):
-        raise ValueError("Ranking chosen titles and positive item ids must have equal non-zero length")
-
-    mismatched = [
-        (title, item_id)
-        for title, item_id in zip(chosen_titles, positive_ids, strict=True)
-        if not title_index.matches(title, item_id)
-    ]
-    if mismatched:
-        raise ValueError(
-            f"Current SFT response titles do not match TSV positive IDs: {mismatched}"
-        )
-
-    candidate_ids: list[int] = []
-    seen: set[int] = set()
-    for title in _candidate_titles(user["content"]):
-        excluded = set(positive_ids) | seen
-        try:
-            item_id = title_index.resolve(title, exclude=excluded)
-        except ValueError:
-            if any(title_index.matches(title, item_id) for item_id in excluded):
+def _image_inventory(root: Path) -> tuple[dict[int, str], dict[str, Any]]:
+    images, metadata = {}, []
+    if root.exists():
+        for file in sorted(root.iterdir()):
+            if not re.fullmatch(r"(0|[1-9]\d*)\.jpg", file.name) or not file.is_file():
                 continue
-            raise
-        candidate_ids.append(item_id)
-        seen.add(item_id)
-    if len(candidate_ids) < len(positive_ids):
-        raise ValueError("Ranking prompt does not contain enough distinct negative candidates")
-
-    negative_ids = rng.sample(candidate_ids, k=len(positive_ids))
-    rejected_content = "\n".join(f'"{title_index.title(item_id)}"' for item_id in negative_ids)
-    return _base_pairwise_sample(
-        sample,
-        user,
-        chosen,
-        rejected_content,
-        positive_ids,
-        negative_ids,
-    )
+            stat = file.stat()
+            metadata.append((file.name, stat.st_size, stat.st_mtime_ns))
+            if stat.st_size > 0:
+                images[int(file.stem)] = str(file.absolute())
+    return images, {"root": str(root.resolve()), "count": len(images), "metadata_sha256": _fingerprint(metadata)}
 
 
-def derive_auc_example(
-    sample: dict[str, Any],
-    title_index: TitleIndex,
-    true_item_id: int,
-    rng: random.Random,
-) -> dict[str, Any]:
-    """Convert one current AUC Yes/No sample into a preference pair."""
-
-    user, chosen = _message_pair(sample)
-    answer = chosen["content"].strip().casefold()
-    if answer not in {"yes", "no"}:
-        raise ValueError(f"AUC assistant answer must be Yes or No, got {chosen['content']!r}")
-
-    true_id = int(true_item_id)
-    target_title = _target_title(user["content"])
-    if answer == "yes":
-        if not title_index.matches(target_title, true_id):
-            raise ValueError("AUC Yes target does not match the TSV next item")
-        negative_candidates = [
-            title_index.resolve(title, exclude={true_id})
-            for title in _negative_context_titles(user["content"])
-        ]
-        negative_id = rng.choice(negative_candidates)
-        rejected_answer = "No"
-    else:
-        negative_id = title_index.resolve(target_title, exclude={true_id})
-        rejected_answer = "Yes"
-    return _base_pairwise_sample(
-        sample,
-        user,
-        chosen,
-        rejected_answer,
-        [true_id],
-        [negative_id],
-    )
-
-
-def _load_targets(tsv_path: str | Path, hit: int, max_sequence_length: int = 6) -> list[list[int]]:
-    if hit not in {1, 3}:
-        raise ValueError("hit must be 1 or 3")
-    targets: list[list[int]] = []
-    with Path(tsv_path).open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            columns = line.rstrip("\n").split("\t")
-            if len(columns) < 2:
-                raise ValueError(f"Invalid TSV row {line_number}: expected at least two columns")
-            item_ids = [int(value) for value in columns[1].split()]
-            if len(item_ids) < max_sequence_length:
-                continue
-            if hit == 1:
-                targets.append([item_ids[-1]])
-            else:
-                targets.append(list(reversed(item_ids[-3:])))
-    return targets
-
-
-def _rebase_existing_images(sample: dict[str, Any], image_root: Path) -> int:
-    rebased = 0
-    localized: list[str] = []
-    for raw_path in sample.get("images", []):
-        candidate = image_root / Path(str(raw_path)).name
-        if candidate.is_file():
-            localized.append(str(candidate.resolve()))
-            rebased += int(str(raw_path) != str(candidate.resolve()))
+def build_example(
+    *, dataset: str, split: str, user_id: int, sequence: list[int], index: TitleIndex,
+    images: dict[int, str], hit: int, seed: int, source_index: int = 0,
+) -> tuple[dict, dict]:
+    """Use a per-user RNG independent of model, file order and image availability."""
+    if len(sequence) < 6 or hit not in (1, 3):
+        raise ValueError("Need 6 or more interactions and hit 1 or 3")
+    history, target = sequence[-6:-1], sequence[-1]
+    rng = random.Random(f"{seed}:{dataset}:{split}:{user_id}")
+    negatives = index.negatives(sequence, 9 if hit == 3 else 1, rng)
+    negative = negatives[0]
+    candidates: list[int] = []
+    query = None
+    lines = ["User history, oldest to newest:"]
+    paths, missing = [], []
+    for item in history:
+        if item in images:
+            prefix = "<image>"
+            paths.append(images[item])
         else:
-            localized.append(str(raw_path))
-    sample["images"] = localized
-    return rebased
+            prefix = "[image unavailable]"
+            missing.append(item)
+        lines.append(f"{prefix} {index.title(item)}")
+    if hit == 3:
+        candidates = [target, *negatives]
+        rng.shuffle(candidates)
+        lines += ["Candidates:", *(index.title(item) for item in candidates)]
+        lines.append("Which candidate is the user most likely to choose next? Reply with its exact title only.")
+        chosen, rejected = index.title(target), index.title(negative)
+    else:
+        yes = rng.random() < 0.5
+        query = target if yes else negative
+        lines += [f"Target: {index.title(query)}", "Will the user like this item? Reply Yes or No."]
+        chosen, rejected = ("Yes", "No") if yes else ("No", "Yes")
 
-def _atomic_json_dump(data: Any, output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_name: str | None = None
+    user = {"role": "user", "content": "\n".join(lines)}
+    answer = {"role": "assistant", "content": chosen}
+    common = {
+        "source_index": source_index, "user_id": user_id, "history_item_ids": history,
+        "target_item_id": target, "query_item_id": query,
+        "candidate_item_ids": candidates, "candidate_titles": [index.title(i) for i in candidates],
+        "positive_item_ids": [target], "negative_item_ids": [negative],
+        "images": paths, "missing_image_item_ids": missing,
+    }
+    common["sample_id"] = _fingerprint([dataset, split, hit, common, user, chosen, rejected])
+    return (
+        {**common, "messages": [user, answer]},
+        {**common, "messages": [user], "chosen": answer,
+         "rejected": {"role": "assistant", "content": rejected}},
+    )
+
+
+def _atomic_write(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
     try:
         with tempfile.NamedTemporaryFile(
-            "w",
-            encoding="utf-8",
-            dir=output_path.parent,
-            prefix=f".{output_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            temporary_name = handle.name
-        os.replace(temporary_name, output_path)
+            mode="w", encoding="utf-8", dir=path.parent, delete=False, suffix=".tmp",
+        ) as target:
+            temporary = Path(target.name)
+            json.dump(value, target, ensure_ascii=False, separators=(",", ":"))
+            target.write("\n")
+        os.replace(temporary, path)
     finally:
-        if temporary_name and os.path.exists(temporary_name):
-            os.unlink(temporary_name)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
-def build_preference_file(
-    source_path: str | Path,
-    title_path: str | Path,
-    tsv_path: str | Path,
-    output_path: str | Path,
-    *,
-    hit: int,
-    seed: int = 2025,
-    force: bool = False,
-) -> dict[str, Any]:
-    """Build a deterministic pairwise file and return a machine-readable report."""
+@dataclass
+class _Job:
+    split: str
+    hit: int
+    sft: Path
+    dpo: Path
+    manifest: Path
+    inputs: dict[str, Any]
 
-    source = Path(source_path)
-    output = Path(output_path)
-    if output.exists() and not force:
-        raise FileExistsError(f"Refusing to overwrite existing derived file: {output}")
-    with source.open("r", encoding="utf-8") as handle:
-        samples = json.load(handle)
-    if not isinstance(samples, list):
-        raise ValueError(f"{source} must contain a JSON list")
+    def check(self, force: bool, validate_only: bool) -> dict | None:
+        paths = (self.sft, self.dpo, self.manifest)
+        if validate_only:
+            for path in paths:
+                if not path.is_file():
+                    raise FileNotFoundError(f"Required prepared file missing: {path}")
+        if force or not any(p.exists() for p in paths):
+            return None
+        if all(p.is_file() for p in paths):
+            cached = json.loads(self.manifest.read_text(encoding="utf-8"))
+            if (isinstance(cached, dict) and isinstance(cached.get("report"), dict)
+                    and cached.get("inputs") == self.inputs and cached.get("outputs") == self.outputs()):
+                return dict(cached["report"], reused=True)
+        raise FileExistsError(f"Stale or incomplete data for {self.dpo}. Review inputs and rebuild with --force.")
 
-    targets = _load_targets(tsv_path, hit)
-    if len(samples) != len(targets):
-        raise ValueError(
-            f"SFT/TSV sample count mismatch after filtering: {len(samples)} != {len(targets)}"
-        )
+    def outputs(self) -> dict:
+        return {"sft": _file_info(self.sft), "dpo": _file_info(self.dpo)}
 
-    title_index = TitleIndex.from_csv(title_path)
-    rng = random.Random(seed)
-    derived: list[dict[str, Any]] = []
-    image_root = source.parent / "images"
-    rebased_images = 0
-    for source_index, (sample, item_ids) in enumerate(zip(samples, targets, strict=True)):
-        try:
-            if hit == 1:
-                result = derive_auc_example(sample, title_index, item_ids[0], rng)
-            else:
-                result = derive_ranking_example(sample, title_index, item_ids, rng)
-        except Exception as error:
-            raise ValueError(f"Failed to derive sample {source_index}: {error}") from error
-        rebased_images += _rebase_existing_images(result, image_root)
-        result["source_index"] = source_index
-        derived.append(result)
+    def run(self, rows: Rows, index: TitleIndex, images: dict[int, str]) -> dict:
+        sft, dpo = [], []
+        counts: Counter = Counter()
+        for i, (user, sequence) in enumerate(rows):
+            if len(sequence) < 6:
+                counts["short_sequence"] += 1
+                continue
+            if any(it not in index.titles for it in sequence[-6:]):
+                counts["missing_title"] += 1
+                continue
+            try:
+                sample, pair = build_example(
+                    dataset=self.inputs["dataset"], split=self.split, hit=self.hit, seed=self.inputs["seed"],
+                    user_id=user, sequence=sequence, source_index=i, index=index, images=images,
+                )
+            except ValueError as error:
+                raise ValueError(f"{self.split} user {user}: {error}") from error
+            sft.append(sample)
+            dpo.append(pair)
+            counts["missing_history_images"] += len(sample["missing_image_item_ids"])
+            if self.hit == 1:
+                counts[pair["chosen"]["content"]] += 1
+        if not sft:
+            raise ValueError(f"No usable {self.split} samples after filtering: {dict(counts)}")
+        _atomic_write(self.sft, sft)
+        _atomic_write(self.dpo, dpo)
+        report = {
+            "split": self.split, "hit": self.hit, "seed": self.inputs["seed"],
+            "chronology": self.inputs["chronology"], "users": len(rows), "samples": len(sft),
+            "invalid_titles": index.invalid, "counts": dict(counts), "sft": str(self.sft),
+            "output": str(self.dpo), "manifest": str(self.manifest), "reused": False,
+        }
+        _atomic_write(self.manifest, {"inputs": self.inputs, "outputs": self.outputs(), "report": report})
+        return report
 
-    _atomic_json_dump(derived, output)
-    return {
-        "source": str(source),
-        "output": str(output),
-        "hit": hit,
-        "seed": seed,
-        "samples": len(derived),
-        "duplicate_titles": len(title_index.duplicates),
-        "rebased_images": rebased_images,
+
+def prepare_data(
+    *, dataset: str, repo_root: Path | str, splits: Sequence[str] = SPLITS, hits: Sequence[int] = (1, 3),
+    seed: int = 2025, force: bool = False, interactions: Path | None = None,
+    data_dir: Path | None = None, titles: Path | None = None, images: Path | None = None,
+    tsv: Path | None = None, output: Path | None = None, sft_output: Path | None = None,
+    validate_only: bool = False,
+) -> list[dict]:
+    """Prepare selected task/split pairs, validating source and output fingerprints on reuse."""
+    if validate_only and force:
+        raise ValueError("validate_only cannot be used with force")
+    if dataset not in DATASETS or not splits or not hits or set(splits) - set(SPLITS) or set(hits) - {1, 3}:
+        raise ValueError("Invalid dataset, split or hit")
+    if dataset == "netflix" and interactions is None:
+        raise ValueError("Netflix TSV sequences follow item IDs. Supply --interactions with real timestamps.")
+    if tsv and (interactions or len(splits) != 1):
+        raise ValueError("--tsv replaces one preassigned split and cannot be combined with --interactions")
+    if (output or sft_output) and len(splits) * len(hits) != 1:
+        raise ValueError("Custom output paths require a single split and task")
+    root = Path(repo_root).resolve()
+    source = Path(data_dir or root / "data" / dataset).resolve()
+    target = root / "artifacts" / "hanorec" / dataset
+    titles = Path(titles or source / f"{dataset.capitalize()}_titles.csv").resolve()
+    images = Path(images or source / "images").resolve()
+    paths = {name: source / f"{name}.tsv" for name in SPLITS}
+    if tsv:
+        paths[splits[0]] = Path(tsv).resolve()
+    files = {"events": Path(interactions).resolve()} if interactions else paths
+    image_paths, image_info = _image_inventory(images)
+    shared = {
+        "version": VERSION, "dataset": dataset, "seed": seed,
+        "chronology": "timestamp" if interactions else "provided_order_unverified",
+        "sources": {name: _file_info(path) for name, path in files.items()},
+        "titles": _file_info(titles), "images": image_info,
     }
+    jobs = []
+    protected = {titles, *files.values()}
+    for split in splits:
+        for hit in hits:
+            sft = Path(sft_output or target / f"{split}-mllm_sft_{hit}.json").resolve()
+            dpo = Path(output or target / f"{split}-mllm_dpo_{hit}.json").resolve()
+            manifest = dpo.with_suffix(".manifest.json")
+            for path in (sft, dpo, manifest):
+                if path in protected or path.is_relative_to(source) or path.is_relative_to(images):
+                    raise ValueError(f"Unsafe output collision with source data or another artifact: {path}")
+                protected.add(path)
+            jobs.append(_Job(split, hit, sft, dpo, manifest, dict(shared, split=split, hit=hit)))
+    cached = [job.check(force, validate_only) for job in jobs]
+    if all(cached):
+        return [info for info in cached if info]
+    rows = chronological_splits(files["events"], seed) if interactions else read_splits(paths)
+    index = TitleIndex.from_csv(titles)
+    return [
+        info or job.run(rows[job.split], index, image_paths)
+        for job, info in zip(jobs, cached, strict=True)
+    ]

@@ -21,10 +21,9 @@ def extract_hanorec_metadata(
 
     if not features:
         return {}
-    present = [all(key in feature for key in _FEATURE_KEYS) for feature in features]
-    if not any(present):
+    if not any(key in feature for feature in features for key in _FEATURE_KEYS):
         return {}
-    if not all(present):
+    if not all(key in feature for feature in features for key in _FEATURE_KEYS):
         raise ValueError("HaNoRec metadata must be present on every sample in a batch")
 
     hardness: list[float] = []

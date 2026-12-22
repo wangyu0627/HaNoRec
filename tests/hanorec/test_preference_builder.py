@@ -1,208 +1,86 @@
-import csv
-import json
-import random
-import tempfile
+"""Candidate identity and formatting checks independent of an LLM runtime."""
+
 import unittest
-from pathlib import Path
 
-from hanorec.data.preference import (
-    TitleIndex,
-    build_preference_file,
-    derive_auc_example,
-    derive_ranking_example,
-)
+from hanorec.data.preference import TitleIndex, build_example
+from hanorec.data.metadata import extract_hanorec_metadata
 
 
-def _ranking_sample():
-    return {
-        "messages": [
-            {
-                "role": "user",
-                "content": (
-                    "The user has watched:\n<image> \"History A\".\n\n"
-                    "Below are the candidate movies:\n"
-                    "\"Negative A\"\n\"Positive C\"\n\"Negative B\"\n"
-                    "\"Positive A\"\n\"Negative C\"\n\"Positive B\"."
-                ),
-            },
-            {
-                "role": "assistant",
-                "content": '"Positive A"\n"Positive B"\n"Positive C"',
-            },
-        ],
-        "images": ["history-a.jpg"],
-    }
-
-
-class TitleIndexTest(unittest.TestCase):
-    def test_duplicate_titles_resolve_to_smallest_item_id(self):
-        index = TitleIndex([(9, "Same"), (3, "Same"), (5, "Other")])
-
-        self.assertEqual(index.resolve("Same"), 3)
-        self.assertEqual(index.duplicates, {"Same": [3, 9]})
-
-    def test_unknown_title_is_rejected(self):
-        index = TitleIndex([(1, "Known")])
-
-        with self.assertRaisesRegex(ValueError, "Unknown title"):
-            index.resolve("Missing")
-
-
-    def test_exact_title_ending_in_period_is_not_cleaned_twice(self):
-        index = TitleIndex([(1, "A complete sentence.")])
-        self.assertEqual(index.resolve("A complete sentence."), 1)
-
-    def test_duplicate_resolution_can_exclude_known_positive_ids(self):
-        index = TitleIndex([(1, "Same"), (2, "Same"), (3, "Other")])
-        self.assertEqual(index.resolve("Same", exclude={1}), 2)
-        self.assertEqual(index.resolve("Same", exclude={2}), 1)
-
-    def test_structural_quotes_preserve_a_real_terminal_quote(self):
-        title = 'Sting: Inside the Songs of "Sacred Love"'
-        index = TitleIndex([(1, title)])
-        self.assertEqual(index.resolve(f'"{title}"'), 1)
-
-    def test_pandas_none_title_matches_cached_nan_text(self):
-        index = TitleIndex([(1, "None")])
-        self.assertEqual(index.resolve("nan"), 1)
-
-class PreferenceDerivationTest(unittest.TestCase):
+class PreferenceTest(unittest.TestCase):
     def setUp(self):
         self.index = TitleIndex(
-            [
-                (1, "Positive A"),
-                (2, "Positive B"),
-                (3, "Positive C"),
-                (4, "Negative A"),
-                (5, "Negative B"),
-                (6, "Negative C"),
-                (7, "Negative D"),
-                (8, "Target Positive"),
-            ]
+            [(i, f"Film {i}") for i in range(1, 18)] +
+            [(50, "film 6"), (51, "  Film  7  "), (52, ""), (53, "[unknown 53]"), (54, "None")]
+        )
+        self.kw = dict(
+            dataset="movielens", split="train", user_id=42, sequence=[1, 2, 3, 4, 5, 6, 7],
+            index=self.index, images={2: "/tmp/2.jpg", 627: "/tmp/627.jpg"}, seed=2025,
         )
 
-    def test_ranking_derivation_preserves_prompt_and_images(self):
-        sample = _ranking_sample()
+    def test_ranked_titles_are_unique_and_decoys_exclude_entire_history(self):
+        sft, dpo = build_example(hit=3, **self.kw)
+        self.assertEqual(sft["history_item_ids"], [2, 3, 4, 5, 6])
+        self.assertEqual(sft["target_item_id"], 7)
+        ids = sft["candidate_item_ids"]
+        titles = sft["candidate_titles"]
+        self.assertEqual(len(ids), 10)
+        self.assertEqual(len(set(ids)), 10)
+        self.assertEqual(len({t.casefold() for t in titles}), 10)
+        self.assertEqual(set(ids) & {1, 2, 3, 4, 5, 6, 7, 50, 51, 52, 53, 54}, {7})
+        self.assertEqual([self.index.title(i) for i in ids], titles)
+        self.assertEqual(sft["messages"][0]["content"].split("Candidates:\n")[1].splitlines()[:10], titles)
+        self.assertEqual(sft["messages"][1], {"role": "assistant", "content": "Film 7"})
+        self.assertEqual(dpo["messages"], sft["messages"][:1])
+        self.assertEqual(dpo["chosen"], sft["messages"][1])
+        self.assertEqual(dpo["positive_item_ids"], [7])
+        neg, = dpo["negative_item_ids"]
+        self.assertIn(neg, ids)
+        self.assertNotEqual(neg, 7)
+        self.assertEqual(dpo["rejected"], {"role": "assistant", "content": self.index.title(neg)})
+        for key in ("candidate_item_ids", "positive_item_ids", "negative_item_ids", "sample_id"):
+            self.assertEqual(sft[key], dpo[key])
 
-        result = derive_ranking_example(
-            sample,
-            self.index,
-            positive_item_ids=[1, 2, 3],
-            rng=random.Random(2025),
-        )
+    def test_binary_answer_and_target_are_consistent(self):
+        labels = set()
+        for uid in range(20):
+            sft, dpo = build_example(hit=1, **dict(self.kw, user_id=uid))
+            labels.add(dpo["chosen"]["content"])
+            self.assertFalse(sft["candidate_item_ids"])
+            self.assertFalse(sft["candidate_titles"])
+            self.assertNotIn("Candidates:", sft["messages"][0]["content"])
+            yes = sft["query_item_id"] == sft["target_item_id"]
+            self.assertEqual(sft["messages"][1]["content"], "Yes" if yes else "No")
+            self.assertEqual(dpo["rejected"]["content"], "No" if yes else "Yes")
+            self.assertEqual(sft["query_item_id"], dpo["positive_item_ids" if yes else "negative_item_ids"][0])
+        self.assertEqual(labels, {"Yes", "No"})
 
-        self.assertEqual(result["messages"], sample["messages"][:1])
-        self.assertEqual(result["images"], sample["images"])
-        self.assertEqual(result["positive_item_ids"], [1, 2, 3])
-        self.assertEqual(len(result["negative_item_ids"]), 3)
-        self.assertTrue(set(result["negative_item_ids"]).isdisjoint({1, 2, 3}))
-        self.assertEqual(result["chosen"], sample["messages"][1])
-        self.assertEqual(result["rejected"]["role"], "assistant")
+    def test_image_count_and_marker_match_without_substitution(self):
+        sft, _ = build_example(hit=3, **self.kw)
+        self.assertEqual(sft["images"], ["/tmp/2.jpg"])
+        self.assertEqual(sft["missing_image_item_ids"], [3, 4, 5, 6])
+        self.assertEqual(sft["messages"][0]["content"].count("<image>"), 1)
+        self.assertEqual(sft["messages"][0]["content"].count("[image unavailable]"), 4)
 
-    def test_ranking_derivation_removes_generated_multiline_outer_quote(self):
-        sample = _ranking_sample()
-        sample["messages"][1]["content"] = f'"{sample["messages"][1]["content"]}"'
+    def test_sampling_is_per_user_and_model_independent(self):
+        a, _ = build_example(hit=3, **self.kw)
+        b, _ = build_example(hit=3, **dict(self.kw, images={}, source_index=99))
+        self.assertEqual(a["candidate_item_ids"], b["candidate_item_ids"])
+        self.assertEqual(a["negative_item_ids"], b["negative_item_ids"])
 
-        result = derive_ranking_example(
-            sample,
-            self.index,
-            positive_item_ids=[1, 2, 3],
-            rng=random.Random(2025),
-        )
-        self.assertEqual(result["positive_item_ids"], [1, 2, 3])
-    def test_auc_yes_uses_correct_and_opposite_answers(self):
-        sample = {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (
-                        "The movies the user has not watched:\n\"Negative A\"\n"
-                        "Whether the user will like the target movie:\n\"Target Positive\""
-                    ),
-                },
-                {"role": "assistant", "content": "Yes"},
-            ],
-            "images": ["history.jpg"],
-        }
+    def test_small_catalog_fails_finitely(self):
+        with self.assertRaisesRegex(ValueError, "Insufficient"):
+            build_example(hit=3, **dict(self.kw, index=TitleIndex([(i, str(i)) for i in range(1, 16)])))
 
-        result = derive_auc_example(sample, self.index, true_item_id=8, rng=random.Random(1))
+    def test_title_index_omits_placeholders_and_preserves_literal_punctuation(self):
+        catalog = TitleIndex([(1, 'The "truth".'), (2, "NaN"), (3, "[unknown 3]"), (4, "a <|im_end|>")])
+        self.assertEqual(catalog.items(), [(1, 'The "truth".')])
+        with self.assertRaisesRegex(ValueError, "Duplicate item"):
+            TitleIndex([(1, "A"), (1, "B")])
 
-        self.assertEqual(result["chosen"]["content"], "Yes")
-        self.assertEqual(result["rejected"]["content"], "No")
-        self.assertEqual(result["positive_item_ids"], [8])
-        self.assertEqual(result["negative_item_ids"], [4])
+    def test_every_sample_missing_one_field_is_not_plain_dpo(self):
+        with self.assertRaisesRegex(ValueError, "every sample"):
+            extract_hanorec_metadata([{"hanorec_hardness": 1.0}, {"hanorec_hardness": 2.0}])
 
-    def test_auc_no_uses_presented_target_as_negative_anchor(self):
-        sample = {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (
-                        "The movies the user has not watched:\n\"Negative B\"\n"
-                        "Whether the user will like the target movie:\n\"Negative C\""
-                    ),
-                },
-                {"role": "assistant", "content": "No"},
-            ],
-            "images": [],
-        }
-
-        result = derive_auc_example(sample, self.index, true_item_id=8, rng=random.Random(1))
-
-        self.assertEqual(result["positive_item_ids"], [8])
-        self.assertEqual(result["negative_item_ids"], [6])
-        self.assertEqual(result["chosen"]["content"], "No")
-        self.assertEqual(result["rejected"]["content"], "Yes")
-
-    def test_file_builder_is_deterministic_and_refuses_overwrite(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "train.json"
-            titles = root / "titles.csv"
-            tsv = root / "train.tsv"
-            output = root / "derived.json"
-            source.write_text(json.dumps([_ranking_sample()]), encoding="utf-8")
-            with titles.open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(["item", "title"])
-                writer.writerows([(i, title) for i, title in self.index.items()])
-            tsv.write_text("10\t99 98 97 3 2 1\n", encoding="utf-8")
-
-            report = build_preference_file(source, titles, tsv, output, hit=3, seed=2025)
-
-            self.assertEqual(report["samples"], 1)
-            self.assertEqual(json.loads(output.read_text(encoding="utf-8"))[0]["source_index"], 0)
-            with self.assertRaises(FileExistsError):
-                build_preference_file(source, titles, tsv, output, hit=3, seed=2025)
-
-
-    def test_file_builder_rebases_existing_images_without_touching_source(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            image_root = root / "images"
-            image_root.mkdir()
-            local_image = image_root / "history-a.jpg"
-            local_image.write_bytes(b"image")
-            sample = _ranking_sample()
-            sample["images"] = ["/data/wy/MLLMRec/data/demo/images/history-a.jpg"]
-            source = root / "train.json"
-            original = json.dumps([sample])
-            source.write_text(original, encoding="utf-8")
-            titles = root / "titles.csv"
-            with titles.open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(["item", "title"])
-                writer.writerows([(i, title) for i, title in self.index.items()])
-            tsv = root / "train.tsv"
-            tsv.write_text("10\t99 98 97 3 2 1\n", encoding="utf-8")
-            output = root / "derived.json"
-
-            report = build_preference_file(source, titles, tsv, output, hit=3)
-            derived = json.loads(output.read_text(encoding="utf-8"))
-
-            self.assertEqual(Path(derived[0]["images"][0]), local_image.resolve())
-            self.assertEqual(source.read_text(encoding="utf-8"), original)
-            self.assertEqual(report["rebased_images"], 1)
 
 if __name__ == "__main__":
     unittest.main()
